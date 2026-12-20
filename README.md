@@ -1,16 +1,28 @@
 # Charge Amps Luna for Home Assistant
 
 Home Assistant integration for Charge Amps Luna with charger status and basic
-control. Installable through HACS. No API key is required.
+control. Installable through Home Assistant Marketplace. No API key is required.
 
 Tested on Home Assistant 2026.10.4.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
-1. Open **HACS > three-dot menu > Custom repositories**.
-2. Add `https://github.com/jkavan/ha-chargeamps-luna` and choose **Integration**.
-3. Download **Charge Amps Luna** and restart Home Assistant.
+Home Assistant 2026.11 and newer include Marketplace.
+
+1. Open **Settings > Marketplace > Add from link**.
+2. Enter `https://github.com/jkavan/ha-chargeamps-luna` and select **Add**.
+   Connect GitHub if prompted.
+3. Open **Charge Amps Luna** and select **Install**.
 4. Go to **Settings > Devices & services > Add integration > Charge Amps Luna**.
+
+Follow any restart prompt when updating the integration.
+
+On Home Assistant 2026.10, add the same repository under **HACS > three-dot menu >
+Custom repositories**, choose **Integration**, then download it and restart HA.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
@@ -23,6 +35,12 @@ Tested on Home Assistant 2026.10.4.
 
 Use the default refresh interval or a longer one where possible. Avoid short
 intervals and frequent manual refreshes to reduce unnecessary load on Charge Amps' servers.
+
+The refresh button and action share a 30-second cooldown per account. After a
+failed status check, the polling interval doubles up to two hours. Longer
+configured intervals stay unchanged. A successful check restores normal polling.
+Portal rate limits also pause manual requests and mode changes until the
+specified retry time, or for five minutes if none is provided.
 
 To change these settings, open the integration entry's three-dot menu and select
 **Reconfigure**. Leave the password blank to keep the current one.
@@ -52,6 +70,14 @@ Add **Luna total energy** under **Settings > Dashboards > Energy > Individual
 devices**. It uses the cloud's `lifetimeEnergyWh` meter, converted to kWh. Session energy is shown separately and resets between sessions.
 
 It will be recorded when HA receives it, earlier hours are not backfilled.
+
+**Last meter sample** shows when the cloud last recorded a reading. **Meter stale**
+turns on at the first refresh after 30 minutes of observed charging without a
+fresh reading. It clears when a recent sample arrives or charging stops.
+
+If a charger has no known meter reading, the integration checks a longer time
+range at startup and at most once a day afterward. Each refresh still checks
+the latest two hours.
 
 ### Automation examples
 
@@ -101,8 +127,8 @@ To release a version, update `version` in `manifest.json`, commit and push,
 then push a matching tag:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 ## Disclaimer

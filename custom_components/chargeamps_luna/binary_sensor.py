@@ -1,9 +1,12 @@
 """Whether the charger is currently charging."""
 
+from datetime import datetime, timedelta
+
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .coordinator import ChargeAmpsConfigEntry
 from .entity import ChargeAmpsEntity, connector_name
@@ -44,10 +47,52 @@ async def async_setup_entry(
                         connector.id, "Fault", len(charger.connectors)
                     )
                     entities.append(fault)
+                    stale = ChargeAmpsStaleMeter(
+                        coordinator, charger, f"connector_{connector.id}_meter_stale", connector.id
+                    )
+                    stale._attr_name = connector_name(
+                        connector.id, "Meter stale", len(charger.connectors)
+                    )
+                    entities.append(stale)
         async_add_entities(entities)
 
     add_entities()
     entry.async_on_unload(coordinator.async_add_listener(add_entities))
+
+
+class ChargeAmpsStaleMeter(ChargeAmpsEntity, BinarySensorEntity):
+    """Allow a new session time to produce its first meter sample."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _charging_since: datetime | None = None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.charger.status != "Offline"
+
+    @callback
+    def _update_freshness(self) -> None:
+        connector = self.connector
+        if not self.available or not connector or not connector.is_charging:
+            self._charging_since = None
+            self._attr_is_on = connector.is_charging if connector else None
+            return
+        now = dt_util.utcnow()
+        self._charging_since = self._charging_since or now
+        last = self._charging_since
+        if connector.energy_sampled_at:
+            last = max(last, datetime.fromisoformat(connector.energy_sampled_at))
+        self._attr_is_on = now - last >= timedelta(minutes=30)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._update_freshness()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_freshness()
+        super()._handle_coordinator_update()
 
 
 class ChargeAmpsChargingSensor(ChargeAmpsEntity, BinarySensorEntity):

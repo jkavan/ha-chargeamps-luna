@@ -39,13 +39,13 @@ jobs:
     needs: version
     uses: ./.github/workflows/tests.yml
 
-  hacs:
+  marketplace:
     needs: version
-    uses: ./.github/workflows/hacs.yml
+    uses: ./.github/workflows/marketplace.yml
 
   publish:
     name: Publish GitHub Release
-    needs: [version, tests, hacs]
+    needs: [version, tests, marketplace]
     runs-on: ubuntu-latest
     permissions:
       contents: write

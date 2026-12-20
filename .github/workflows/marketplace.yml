@@ -1,4 +1,4 @@
-name: HACS validation
+name: Marketplace validation
 on:
   push:
     branches:
@@ -12,7 +12,8 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - name: Validate repository for HACS
+      - name: Validate repository for Marketplace
+        # Marketplace uses the HACS repository format and validator.
         uses: hacs/action@main
         with:
           category: integration

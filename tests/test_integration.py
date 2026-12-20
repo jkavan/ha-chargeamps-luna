@@ -82,14 +82,87 @@ async def test_energy_sensors_preserve_precision_and_availability(hass, loaded):
     assert hass.states.get("sensor.luna_total_energy").state == "6169.583"
 
 
-async def test_manual_refresh_button_and_action(hass, loaded):
+async def test_manual_refresh_button_and_action(hass, freezer, loaded):
     _, read, _ = loaded
     await hass.services.async_call(
         "button", "press", {"entity_id": "button.luna_refresh_status"}, blocking=True
     )
     assert read.await_count == 2
     await hass.services.async_call(DOMAIN, "refresh", {}, blocking=True)
+    assert read.await_count == 2
+    freezer.tick(timedelta(seconds=30))
+    await hass.services.async_call(DOMAIN, "refresh", {}, blocking=True)
     assert read.await_count == 3
+
+
+async def test_backoff_and_recovery(hass, freezer, loaded):
+    entry, read, _ = loaded
+    read.side_effect = CannotConnect("Offline")
+    for interval in (30, 60, 120, 120):
+        with pytest.raises(HomeAssistantError, match="Offline"):
+            await entry.runtime_data.async_refresh_status()
+        assert entry.runtime_data.update_interval == timedelta(minutes=interval)
+        freezer.tick(timedelta(minutes=1))
+    read.side_effect = None
+    freezer.tick(timedelta(minutes=118))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert read.await_count == 5
+    freezer.tick(timedelta(minutes=2))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert read.await_count == 6
+    assert entry.runtime_data.update_interval == timedelta(minutes=15)
+
+
+async def test_meter_rate_limit_preserves_status_and_delays_poll(hass, freezer, loaded):
+    entry, read, _ = loaded
+    coordinator = entry.runtime_data
+    coordinator.client.cooldown.defer("3600")
+    # Status succeeded before the meter endpoint requested a pause.
+    coordinator.async_set_updated_data(coordinator.data)
+    assert coordinator.update_interval > timedelta(hours=1)
+    with pytest.raises(HomeAssistantError, match="paused"):
+        await coordinator.async_refresh_status()
+    freezer.tick(timedelta(minutes=59))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert read.await_count == 1
+    assert hass.states.get("sensor.luna_status").state == "Online"
+    freezer.tick(timedelta(minutes=2))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert read.await_count == 2
+    assert coordinator.update_interval == timedelta(minutes=15)
+
+
+async def test_meter_freshness_only_during_charging(hass, freezer, loaded):
+    coordinator = loaded[0].runtime_data
+    charger = coordinator.data["test-luna"]
+    stale = "binary_sensor.luna_meter_stale"
+    sample = "sensor.luna_last_meter_sample"
+
+    def update(charging, stamp=None):
+        connector = replace(charger.connectors[0], is_charging=charging, energy_sampled_at=stamp)
+        coordinator.async_set_updated_data({charger.id: replace(charger, connectors=(connector,))})
+
+    update(True)
+    assert hass.states.get(sample).state == "unknown"
+    assert hass.states.get(stale).state == "off"
+    freezer.tick(timedelta(minutes=30))
+    update(True)
+    assert hass.states.get(stale).state == "on"
+    stamp = dt_util.utcnow().replace(microsecond=0).isoformat()
+    update(True, stamp)
+    assert hass.states.get(sample).state == stamp
+    assert hass.states.get(stale).state == "off"
+    freezer.tick(timedelta(minutes=31))
+    update(True, stamp)
+    assert hass.states.get(stale).state == "on"
+    update(False, stamp)
+    assert hass.states.get(stale).state == "off"
+    update(True, stamp)
+    assert hass.states.get(stale).state == "off"
 
 
 async def test_mode_selector(hass, freezer, loaded, raw_chargers):

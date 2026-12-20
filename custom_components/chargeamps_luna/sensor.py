@@ -67,6 +67,16 @@ async def async_setup_entry(
                         connector.id, "Total energy", len(charger.connectors)
                     )
                     entities.append(total)
+                    sample = ChargeAmpsMeterSampleSensor(
+                        coordinator,
+                        charger,
+                        f"connector_{connector.id}_last_meter_sample",
+                        connector.id,
+                    )
+                    sample._attr_name = connector_name(
+                        connector.id, "Last meter sample", len(charger.connectors)
+                    )
+                    entities.append(sample)
         async_add_entities(entities)
 
     add_entities()
@@ -146,6 +156,23 @@ class ChargeAmpsSessionEnergySensor(ChargeAmpsEntity, SensorEntity):
     def native_value(self) -> float | None:
         if connector := self.connector:
             return connector.session_energy_kwh
+        return None
+
+
+class ChargeAmpsMeterSampleSensor(ChargeAmpsEntity, SensorEntity):
+    """Time of the last known meter observation, including during outages."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:
+        return self.connector is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        if (connector := self.connector) and connector.energy_sampled_at:
+            return datetime.fromisoformat(connector.energy_sampled_at)
         return None
 
 

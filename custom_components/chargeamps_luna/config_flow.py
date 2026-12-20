@@ -10,6 +10,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_URL, CONF_USERNAME
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
+from . import account_cooldown
 from .api import AuthenticationError, CannotConnect, ChargeAmpsClient, normalize_url
 from .const import CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL, DEFAULT_URL, DOMAIN
 
@@ -23,7 +24,13 @@ async def async_validate_input(hass, data: dict) -> bool:
     """Validate credentials and charger access without persisting a session."""
     session = async_create_clientsession(hass, auto_cleanup=False, cookie_jar=CookieJar())
     try:
-        client = ChargeAmpsClient(session, data[CONF_URL], data[CONF_USERNAME], data[CONF_PASSWORD])
+        client = ChargeAmpsClient(
+            session,
+            data[CONF_URL],
+            data[CONF_USERNAME],
+            data[CONF_PASSWORD],
+            cooldown=account_cooldown(hass, account_id(data)),
+        )
         return bool(await client.async_get_chargers(include_energy=False))
     finally:
         # Home Assistant owns the shared connector; detach this temporary session.

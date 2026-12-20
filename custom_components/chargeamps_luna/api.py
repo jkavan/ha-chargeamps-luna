@@ -11,6 +11,7 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from math import isfinite
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -87,6 +88,39 @@ class CannotConnect(ChargeAmpsError):
 
 class ModeError(ChargeAmpsError):
     """The requested mode could not be applied or confirmed."""
+
+
+@dataclass
+class PortalCooldown:
+    """Share portal-imposed delays across setup retries for one account."""
+
+    until: datetime | None = None
+
+    def remaining(self) -> float:
+        if self.until is None:
+            return 0
+        return max(0, (self.until - datetime.now(UTC)).total_seconds())
+
+    def defer(self, header: str | None) -> None:
+        now = datetime.now(UTC)
+        value = (header or "").strip()
+        try:
+            if value.isascii() and value.isdecimal():
+                deadline = now + timedelta(seconds=int(value))
+            else:
+                deadline = parsedate_to_datetime(value)
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=UTC)
+            if deadline > now:
+                self.until = deadline
+                return
+        except ValueError, OverflowError, TypeError:
+            pass
+        self.until = now + timedelta(minutes=5)
+
+    def check(self) -> None:
+        if self.remaining():
+            raise CannotConnect(f"Portal requests paused until {self.until.isoformat()}.")
 
 
 class _HTTPError(ChargeAmpsError):
@@ -218,7 +252,17 @@ def parse_chargers(data: Any) -> dict[str, Charger]:
 class ChargeAmpsClient:
     """Account-isolated cookie session; serialize polls and mode updates."""
 
-    def __init__(self, session: aiohttp.ClientSession, url: str, username: str, password: str):
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        username: str,
+        password: str,
+        *,
+        cooldown: PortalCooldown | None = None,
+    ):
+        self.cooldown = cooldown or PortalCooldown()
+        self._next_extended_read: dict[str, datetime] = {}
         self.session = session
         self.url = normalize_url(url)
         self._username = username
@@ -232,6 +276,7 @@ class ChargeAmpsClient:
     async def _request(
         self, method: str, path: str, body: dict | None = None, *, csrf: bool = False
     ) -> Any:
+        self.cooldown.check()
         headers = {
             "Accept": "application/json",
             "Origin": self.url,
@@ -250,6 +295,13 @@ class ChargeAmpsClient:
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as response:
+                if response.status == 429 or (
+                    response.status == 503 and "Retry-After" in response.headers
+                ):
+                    self.cooldown.defer(response.headers.get("Retry-After"))
+                    raise CannotConnect(
+                        f"The portal returned HTTP {response.status}. Requests paused until {self.cooldown.until.isoformat()}."
+                    )
                 if response.status >= 300:
                     raise _HTTPError(response.status)
                 if token := response.headers.get("X-CSRF-TOKEN"):
@@ -319,9 +371,9 @@ class ChargeAmpsClient:
                 cached = self._lifetime_energy.get(charger.id, {})
                 measured = await self._read_lifetime_energy(charger.id, now, 2, "5m")
                 missing = {c.id for c in charger.connectors} - (cached.keys() | measured.keys())
-                if missing:
-                    # On first load an idle charger may have no recent samples. These
-                    # bounded fallback reads find its last meter value; no history is summed.
+                if missing and now >= self._next_extended_read.get(charger.id, now):
+                    self._next_extended_read[charger.id] = now + timedelta(days=1)
+                    # Look for the last reading of an idle charger at most once per day.
                     measured = (
                         await self._read_lifetime_energy(charger.id, now, 24, "5m") | measured
                     )
@@ -352,7 +404,15 @@ class ChargeAmpsClient:
             except CannotConnect as err:
                 # Keep status and controls usable, but never substitute zero for a failed read.
                 errors.append(str(err))
-                result[charger.id] = charger
+                result[charger.id] = replace(
+                    charger,
+                    connectors=tuple(
+                        replace(c, energy_sampled_at=cached[c.id][1].isoformat())
+                        if c.id in cached
+                        else c
+                        for c in charger.connectors
+                    ),
+                )
         error = errors[0] if errors else None
         if error and self.energy_error is None:
             LOGGER.warning("Cannot refresh charging energy: %s", error)

@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.typing import ConfigType
 
-from .api import ChargeAmpsClient
+from .api import ChargeAmpsClient, PortalCooldown
 from .const import DOMAIN
 from .coordinator import ChargeAmpsConfigEntry, ChargeAmpsCoordinator
 
@@ -35,11 +35,20 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+def account_cooldown(hass: HomeAssistant, unique_id: str | None) -> PortalCooldown:
+    """Keep the deadline across validation, setup retries and reloads."""
+    return hass.data.setdefault(DOMAIN, {}).setdefault(unique_id, PortalCooldown())
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ChargeAmpsConfigEntry) -> bool:
     """Create an isolated session, poll, and load platforms."""
     session = async_create_clientsession(hass, cookie_jar=CookieJar())
     client = ChargeAmpsClient(
-        session, entry.data[CONF_URL], entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD]
+        session,
+        entry.data[CONF_URL],
+        entry.data[CONF_USERNAME],
+        entry.data[CONF_PASSWORD],
+        cooldown=account_cooldown(hass, entry.unique_id),
     )
     coordinator = ChargeAmpsCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()

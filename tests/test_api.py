@@ -4,7 +4,8 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from types import SimpleNamespace
 
 import aioresponses.core as response_core
@@ -14,6 +15,7 @@ from aioresponses import aioresponses
 
 from custom_components.chargeamps_luna.api import (
     AuthenticationError,
+    CannotConnect,
     ChargeAmpsClient,
     ModeError,
     normalize_url,
@@ -282,6 +284,7 @@ async def test_energy_failure_and_empty_idle_window_never_report_zero(raw_charge
             failed = (await client.async_get_chargers())["test-luna"]
             assert failed.status == "Online"
             assert failed.connectors[0].total_energy_kwh is None
+            assert failed.connectors[0].energy_sampled_at == "2026-11-05T20:09:45+00:00"
             assert client.energy_error and "PRIVATE_RESPONSE" not in client.energy_error
             for _ in range(2):
                 recovered = (await client.async_get_chargers())["test-luna"].connectors[0]
@@ -325,3 +328,49 @@ async def test_idle_startup_fallback_keeps_connectors_separate_and_accepts_zero(
         ]
         assert len(calls) == 4
         assert sum("resolution=1d" in str(url) for method, url in responses.requests) == 1
+
+
+async def test_empty_meter_history_retried_daily(raw_chargers, freezer):
+    with aioresponses() as responses:
+        responses.post(API + "/auth/login", payload={})
+        responses.get(OWNED, payload=raw_chargers, repeat=True)
+        responses.get(ENERGY, payload={"series": []}, repeat=True)
+        async with ClientSession() as session:
+            client = ChargeAmpsClient(session, "my.charge.space", "user", "secret")
+            for hours, expected in [(0, 3), (1, 4), (22, 5), (1, 8)]:
+                freezer.tick(timedelta(hours=hours))
+                await client.async_get_chargers()
+                assert (
+                    sum(
+                        len(calls)
+                        for (_, url), calls in responses.requests.items()
+                        if "/consumption-data?" in str(url)
+                    )
+                    == expected
+                )
+
+
+@pytest.mark.parametrize(
+    "header,seconds", [("90", 90), ("date", 90), ("invalid", 300), (None, 300)]
+)
+async def test_rate_limit_blocks_reads_and_writes_until_expiry(
+    raw_chargers, freezer, header, seconds
+):
+    if header == "date":
+        header = format_datetime(datetime.now(UTC) + timedelta(seconds=seconds), usegmt=True)
+    with aioresponses() as responses:
+        responses.post(API + "/auth/login", payload={})
+        responses.get(OWNED, status=429, headers={"Retry-After": header} if header else {})
+        responses.get(OWNED, payload=raw_chargers)
+        async with ClientSession() as session:
+            client = ChargeAmpsClient(session, "my.charge.space", "user", "secret")
+            with pytest.raises(CannotConnect, match="429"):
+                await client.async_get_chargers()
+            freezer.tick(timedelta(seconds=seconds - 1))
+            with pytest.raises(CannotConnect, match="paused"):
+                await client.async_set_mode("test-luna", 1, "Off")
+            with pytest.raises(CannotConnect, match="paused"):
+                await client.async_get_chargers()
+            assert sum(map(len, responses.requests.values())) == 2
+            freezer.tick(timedelta(seconds=1))
+            assert await client.async_get_chargers(include_energy=False)
